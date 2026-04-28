@@ -1,3 +1,4 @@
+#include <ctype.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,7 +17,10 @@ typedef enum dds_format
 {
     DDS_FMT_DXT1,
     DDS_FMT_DXT3,
-    DDS_FMT_DXT5
+    DDS_FMT_DXT5,
+    DDS_FMT_A8R8G8B8,
+    DDS_FMT_X8R8G8B8,
+    DDS_FMT_R5G6B5
 } dds_format;
 
 typedef struct dds_pixel_format
@@ -57,6 +61,7 @@ _Static_assert(sizeof(dds_pixel_format) == 32, "DDS pixel format must be 32 byte
 #define DDSD_CAPS 0x00000001u
 #define DDSD_HEIGHT 0x00000002u
 #define DDSD_WIDTH 0x00000004u
+#define DDSD_PITCH 0x00000008u
 #define DDSD_PIXELFORMAT 0x00001000u
 #define DDSD_MIPMAPCOUNT 0x00020000u
 #define DDSD_LINEARSIZE 0x00080000u
@@ -66,6 +71,8 @@ _Static_assert(sizeof(dds_pixel_format) == 32, "DDS pixel format must be 32 byte
 #define DDSCAPS_MIPMAP 0x00400000u
 
 #define DDPF_FOURCC 0x00000004u
+#define DDPF_RGB 0x00000040u
+#define DDPF_ALPHAPIXELS 0x00000001u
 
 #define STBIR_LAYOUT_RGBA ((stbir_pixel_layout)4)
 
@@ -105,6 +112,34 @@ static size_t compressed_level_size(int width, int height, dds_format fmt)
     int blocks_y = (height + 3) / 4;
     int block_bytes = (fmt == DDS_FMT_DXT1) ? 8 : 16;
     return (size_t)blocks_x * (size_t)blocks_y * (size_t)block_bytes;
+}
+
+static int is_compressed_format(dds_format fmt)
+{
+    return fmt == DDS_FMT_DXT1 || fmt == DDS_FMT_DXT3 || fmt == DDS_FMT_DXT5;
+}
+
+static int bytes_per_pixel(dds_format fmt)
+{
+    if (fmt == DDS_FMT_R5G6B5)
+    {
+        return 2;
+    }
+    return 4;
+}
+
+static size_t uncompressed_level_size(int width, int height, dds_format fmt)
+{
+    return (size_t)width * (size_t)height * (size_t)bytes_per_pixel(fmt);
+}
+
+static size_t level_size(int width, int height, dds_format fmt)
+{
+    if (is_compressed_format(fmt))
+    {
+        return compressed_level_size(width, height, fmt);
+    }
+    return uncompressed_level_size(width, height, fmt);
 }
 
 static void write_dxt3_alpha_block(uint8_t out_alpha[8], const uint8_t block_rgba[64])
@@ -187,6 +222,57 @@ static int write_compressed_level(FILE *out, const uint8_t *rgba, int width, int
     return 1;
 }
 
+static int write_uncompressed_level(FILE *out, const uint8_t *rgba, int width, int height, dds_format fmt)
+{
+    int y;
+    for (y = 0; y < height; ++y)
+    {
+        int x;
+        for (x = 0; x < width; ++x)
+        {
+            const uint8_t *src = rgba + (size_t)(y * width + x) * 4;
+            if (fmt == DDS_FMT_A8R8G8B8)
+            {
+                uint8_t out_px[4];
+                out_px[0] = src[2];
+                out_px[1] = src[1];
+                out_px[2] = src[0];
+                out_px[3] = src[3];
+                if (fwrite(out_px, 1, 4, out) != 4)
+                {
+                    return 0;
+                }
+            }
+            else if (fmt == DDS_FMT_X8R8G8B8)
+            {
+                uint8_t out_px[4];
+                out_px[0] = src[2];
+                out_px[1] = src[1];
+                out_px[2] = src[0];
+                out_px[3] = 0;
+                if (fwrite(out_px, 1, 4, out) != 4)
+                {
+                    return 0;
+                }
+            }
+            else
+            {
+                uint16_t v = (uint16_t)(((uint16_t)(src[0] >> 3) << 11) |
+                                        ((uint16_t)(src[1] >> 2) << 5) |
+                                        ((uint16_t)(src[2] >> 3)));
+                uint8_t out_px[2];
+                out_px[0] = (uint8_t)(v & 0xFF);
+                out_px[1] = (uint8_t)((v >> 8) & 0xFF);
+                if (fwrite(out_px, 1, 2, out) != 2)
+                {
+                    return 0;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
 static const char *format_name(dds_format fmt)
 {
     if (fmt == DDS_FMT_DXT1)
@@ -197,24 +283,66 @@ static const char *format_name(dds_format fmt)
     {
         return "DXT3";
     }
-    return "DXT5";
+    if (fmt == DDS_FMT_DXT5)
+    {
+        return "DXT5";
+    }
+    if (fmt == DDS_FMT_A8R8G8B8)
+    {
+        return "A8R8G8B8";
+    }
+    if (fmt == DDS_FMT_X8R8G8B8)
+    {
+        return "X8R8G8B8";
+    }
+    return "R5G6B5";
+}
+
+static int str_ieq(const char *a, const char *b)
+{
+    while (*a != '\0' && *b != '\0')
+    {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b))
+        {
+            return 0;
+        }
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
 }
 
 static int parse_format(const char *s, dds_format *out_fmt)
 {
-    if (strcmp(s, "dxt1") == 0 || strcmp(s, "DXT1") == 0 || strcmp(s, "dx1") == 0 || strcmp(s, "DX1") == 0)
+    if (str_ieq(s, "dxt1") || str_ieq(s, "dx1") || str_ieq(s, "dxt1a") ||
+        str_ieq(s, "D3DFMT_DXT1") || str_ieq(s, "D3DFMT_DXT1A"))
     {
         *out_fmt = DDS_FMT_DXT1;
         return 1;
     }
-    if (strcmp(s, "dxt3") == 0 || strcmp(s, "DXT3") == 0)
+    if (str_ieq(s, "dxt3") || str_ieq(s, "D3DFMT_DXT3"))
     {
         *out_fmt = DDS_FMT_DXT3;
         return 1;
     }
-    if (strcmp(s, "dxt5") == 0 || strcmp(s, "DXT5") == 0)
+    if (str_ieq(s, "dxt5") || str_ieq(s, "D3DFMT_DXT5"))
     {
         *out_fmt = DDS_FMT_DXT5;
+        return 1;
+    }
+    if (str_ieq(s, "a8r8g8b8") || str_ieq(s, "D3DFMT_A8R8G8B8") || str_ieq(s, "rgba8") || str_ieq(s, "uncompressed"))
+    {
+        *out_fmt = DDS_FMT_A8R8G8B8;
+        return 1;
+    }
+    if (str_ieq(s, "x8r8g8b8") || str_ieq(s, "D3DFMT_X8R8G8B8"))
+    {
+        *out_fmt = DDS_FMT_X8R8G8B8;
+        return 1;
+    }
+    if (str_ieq(s, "r5g6b5") || str_ieq(s, "D3DFMT_R5G6B5"))
+    {
+        *out_fmt = DDS_FMT_R5G6B5;
         return 1;
     }
     return 0;
@@ -223,11 +351,14 @@ static int parse_format(const char *s, dds_format *out_fmt)
 static void print_usage(const char *exe)
 {
     fprintf(stderr,
-            "Usage: %s <input-image> -o <output.dds> [-f dxt1|dxt3|dxt5] [-q] [--no-mips]\n"
+            "Usage: %s <input-image> -o <output.dds> [-f <format>] [-q] [--no-mips] [--no-compression]\n"
             "  <input-image>  First positional argument.\n"
             "  -o <path>      Output DDS path.\n"
-            "  -f <format>    Compression format (default: dxt1).\n"
-            "  -q             High quality compression (slower).\n",
+            "  -f <format>    dxt1, dxt1a, dxt3, dxt5, a8r8g8b8, x8r8g8b8, r5g6b5,\n"
+            "                 and D3DFMT_* names for the same formats.\n"
+            "  -q             High quality compression (only affects DXT).\n"
+            "  --no-mips      Disable mipmap generation.\n"
+            "  --no-compression  Alias for -f D3DFMT_A8R8G8B8.\n",
             exe);
 }
 
@@ -299,6 +430,11 @@ int main(int argc, char **argv)
                 dxt_mode |= STB_DXT_HIGHQUAL;
                 i += 1;
             }
+            else if (strcmp(argv[i], "--no-compression") == 0)
+            {
+                fmt = DDS_FMT_A8R8G8B8;
+                i += 1;
+            }
             else if (strcmp(argv[i], "--no-mips") == 0 || strcmp(argv[i], "--no-mipmap") == 0 || strcmp(argv[i], "--no-mipmaps") == 0)
             {
                 generate_mips = 0;
@@ -342,14 +478,50 @@ int main(int argc, char **argv)
 
     memset(&hdr, 0, sizeof(hdr));
     hdr.size = 124;
-    hdr.flags = DDSD_CAPS | DDSD_HEIGHT | DDSD_WIDTH | DDSD_PIXELFORMAT | DDSD_LINEARSIZE;
+    hdr.flags = DDSD_CAPS | DDSD_HEIGHT | DDSD_WIDTH | DDSD_PIXELFORMAT;
     hdr.height = (uint32_t)height;
     hdr.width = (uint32_t)width;
-    hdr.pitch_or_linear_size = (uint32_t)compressed_level_size(width, height, fmt);
+    if (is_compressed_format(fmt))
+    {
+        hdr.flags |= DDSD_LINEARSIZE;
+        hdr.pitch_or_linear_size = (uint32_t)level_size(width, height, fmt);
+        hdr.ddspf.flags = DDPF_FOURCC;
+        hdr.ddspf.fourcc = make_fourcc('D', 'X', 'T', (fmt == DDS_FMT_DXT1) ? '1' : (fmt == DDS_FMT_DXT3 ? '3' : '5'));
+    }
+    else
+    {
+        hdr.flags |= DDSD_PITCH;
+        hdr.pitch_or_linear_size = (uint32_t)((size_t)width * (size_t)bytes_per_pixel(fmt));
+        hdr.ddspf.flags = DDPF_RGB;
+        hdr.ddspf.fourcc = 0;
+        if (fmt == DDS_FMT_A8R8G8B8)
+        {
+            hdr.ddspf.flags |= DDPF_ALPHAPIXELS;
+            hdr.ddspf.rgb_bit_count = 32;
+            hdr.ddspf.r_mask = 0x00FF0000u;
+            hdr.ddspf.g_mask = 0x0000FF00u;
+            hdr.ddspf.b_mask = 0x000000FFu;
+            hdr.ddspf.a_mask = 0xFF000000u;
+        }
+        else if (fmt == DDS_FMT_X8R8G8B8)
+        {
+            hdr.ddspf.rgb_bit_count = 32;
+            hdr.ddspf.r_mask = 0x00FF0000u;
+            hdr.ddspf.g_mask = 0x0000FF00u;
+            hdr.ddspf.b_mask = 0x000000FFu;
+            hdr.ddspf.a_mask = 0;
+        }
+        else
+        {
+            hdr.ddspf.rgb_bit_count = 16;
+            hdr.ddspf.r_mask = 0x0000F800u;
+            hdr.ddspf.g_mask = 0x000007E0u;
+            hdr.ddspf.b_mask = 0x0000001Fu;
+            hdr.ddspf.a_mask = 0;
+        }
+    }
     hdr.mip_map_count = 0;
     hdr.ddspf.size = 32;
-    hdr.ddspf.flags = DDPF_FOURCC;
-    hdr.ddspf.fourcc = make_fourcc('D', 'X', 'T', (fmt == DDS_FMT_DXT1) ? '1' : (fmt == DDS_FMT_DXT3 ? '3' : '5'));
     hdr.caps = DDSCAPS_TEXTURE;
     if (mip_count > 1)
     {
@@ -381,7 +553,9 @@ int main(int argc, char **argv)
 
     for (level = 0; level < mip_count; ++level)
     {
-        if (!write_compressed_level(out, level_pixels, level_w, level_h, fmt, dxt_mode))
+        int ok = is_compressed_format(fmt) ? write_compressed_level(out, level_pixels, level_w, level_h, fmt, dxt_mode) : write_uncompressed_level(out, level_pixels, level_w, level_h, fmt);
+
+        if (!ok)
         {
             fprintf(stderr, "Error: failed while writing mip level %d.\n", level);
             fclose(out);
